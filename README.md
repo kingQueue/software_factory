@@ -98,3 +98,5 @@ python tests/pipeline_smoke.py -v
 
 The first suite checks local contracts, filesystem scope, task graphs, endpoint restrictions and persistent state. The second uses Docker to exercise Godot import, script parsing, runtime and frame capture, both official MCP SDKs over stdio, and propagation of a deliberately failing test. The pipeline integration suite executes parallel worktrees, an intentional implementation failure and repair, re-entry after completion, and a real Git push to a disposable local bare repository. Never interpret a blocked run as a finished release. Inspect its last error and the verification transcript with `replay`.
 
+#   s o f t w a r e _ f a c t o r y  
+ 
