@@ -50,10 +50,12 @@ SCHEMAS = {
 SCHEMAS["rescope"] = obj(
     action=dict(enum=["repair_test", "repair_implementation", "operator"]), rationale=S
 )
+SCHEMAS["doc_qa"] = obj(checks=arr(obj(criterion=S, pattern=S), 1, 8))
 SCHEMAS["vision"] = SCHEMAS["reviewer"]
 SCHEMAS["planner"]["properties"]["question"] = dict(type=["string", "null"])
 PROMPTS = {
     "rescope": "Act as the Architect. Diagnose repeated verification failure using acceptance criteria and observed errors. Choose repair_test ONLY when the test imposes an incorrect or unrequested condition. Preserve all required behavior. Explain a precise correction. Escalate genuinely ambiguous scope to the operator.",
+    "doc_qa": "You are QA. Turn each README acceptance criterion into a flexible Python regex that checks the actual document. Use short content-based expressions. Allow normal variations in whitespace, phrasing and punctuation. Do not require exact headings or specific Markdown styles unless requested.",
     "vision": "Inspect this actual game frame. Reject a blank or broken-looking frame. Describe visible evidence.",
     "orchestrator": "Choose generic for ordinary apps, libraries, scripts and CLIs in any language. Only choose mcp-python or mcp-typescript when the user requests a Model Context Protocol server. Use godot for Godot games. Respect explicit language choice.",
     "planner": "Write a compact product spec. Choose reasonable defaults and state assumptions. Criteria must be observable and independently testable. Only when ambiguity prevents a meaningful spec, return one blocking question in optional field question.",
@@ -117,6 +119,7 @@ def input_schema(role):
         "planner": ["idea", "playbook"],
         "architect": ["spec", "playbook", "scaffold"],
         "qa": ["task", "playbook", "interfaces"],
+        "doc_qa": ["task", "playbook", "interfaces"],
         "implementer": ["task", "source", "feedback", "playbook"],
         "asset": ["task", "source", "feedback", "playbook"],
         "reviewer": ["task", "diff", "evidence"],

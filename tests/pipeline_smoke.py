@@ -49,6 +49,8 @@ class ScriptedRoles:
                     ),
                 ],
             )
+        if role == "doc_qa":
+            return dict(checks=[dict(criterion="Document usage", pattern="Usage")])
         if role == "qa":
             i = task.split(":")[1]
             name = f"tests/s{i}/test_slice.py"

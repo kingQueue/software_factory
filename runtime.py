@@ -170,7 +170,9 @@ class Model:
             dict(role="system", content=system),
             dict(role="user", content=encoded(fields)),
         ]
-        route = self.cfg["roles"]["architect" if role == "rescope" else role]
+        route = self.cfg["roles"][
+            {"rescope": "architect", "doc_qa": "qa"}.get(role, role)
+        ]
         context = min(self.cfg["context"], route.get("context", self.cfg["context"]))
         output = min(self.cfg["output"], route.get("output", self.cfg["output"]))
         for attempt in range(3):

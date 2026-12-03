@@ -66,7 +66,23 @@ class Factory:
         if prior is not None:
             return prior
         for attempt in range(3):
-            value = self.model.ask(role, agent or role, key, fields)
+            doc_only = role == "qa" and fields["task"]["files"] == ["README.md"]
+            value = self.model.ask(
+                "doc_qa" if doc_only else role, agent or role, key, fields
+            )
+            if doc_only:
+                name = "tests/s" + key.split(":")[1] + "/test_readme.py"
+                body = (
+                    "import re\nfrom pathlib import Path\n\n"
+                    "def test_readme_contract():\n"
+                    "    text = Path('README.md').read_text(encoding='utf8')\n"
+                    "    assert text.strip()\n"
+                    "    for check in " + repr(value["checks"]) + ":\n"
+                    "        assert re.search(check['pattern'], text, re.I | re.M | re.S), check['criterion']\n"
+                )
+                value = dict(
+                    files=[dict(path=name, content=body)], command=["pytest", name]
+                )
             try:
                 if check:
                     check(value)
