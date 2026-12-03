@@ -1,0 +1,57 @@
+{
+  "endpoint": "http://127.0.0.1:11434/v1",
+  "models": {
+    "primary": "software-factory-coder:8k",
+    "installed_coder": "qwen3-coder:30b",
+    "planning": "qwen3:30b-a3b"
+  },
+  "concurrency": 1,
+  "workers": 2,
+  "context": 8192,
+  "output": 2400,
+  "request_seconds": 360,
+  "retries": 3,
+  "token_budget": 600000,
+  "wall_seconds": 10800,
+  "iterations": 120,
+  "engine": "docker",
+  "image": "software-factory-worker:1",
+  "godot_image": "software-factory-godot:1",
+  "memory": "3g",
+  "cpus": 2,
+  "test_seconds": 120,
+  "roles": {
+    "orchestrator": {
+      "model": "primary",
+      "temperature": 0.1
+    },
+    "planner": {
+      "model": "primary",
+      "temperature": 0.6
+    },
+    "architect": {
+      "model": "primary",
+      "temperature": 0.35
+    },
+    "implementer": {
+      "model": "primary",
+      "temperature": 0.15
+    },
+    "qa": {
+      "model": "primary",
+      "temperature": 0.2
+    },
+    "reviewer": {
+      "model": "primary",
+      "temperature": 0.1
+    },
+    "asset": {
+      "model": "primary",
+      "temperature": 0.55
+    },
+    "integrator": {
+      "model": "primary",
+      "temperature": 0.1
+    }
+  }
+}
