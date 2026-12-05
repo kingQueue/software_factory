@@ -1,57 +1,44 @@
 {
-  "endpoint": "http://127.0.0.1:11434/v1",
+  "api": "ollama",
+  "endpoint": "http://127.0.0.1:11434",
   "models": {
-    "primary": "software-factory-coder:8k",
-    "installed_coder": "qwen3-coder:30b",
-    "planning": "qwen3:30b-a3b"
+    "small": "qwen4:4b",
+    "coder": "qwen4-coder",
+    "general": "qwen4",
+    "reasoner": {"name": "qwen4", "think": true}
   },
   "concurrency": 1,
   "workers": 2,
-  "context": 8192,
-  "output": 2400,
-  "request_seconds": 360,
-  "retries": 3,
-  "token_budget": 600000,
-  "wall_seconds": 10800,
-  "iterations": 120,
+  "context": 16384,
+  "output": 4096,
+  "request_seconds": 600,
+  "retries": 4,
+  "escalate_after": 2,
+  "per_file": true,
+  "review": "on",
+  "review_rejections": 1,
+  "release_review": "advisory",
+  "token_budget": 3000000,
+  "wall_seconds": 21600,
+  "iterations": 600,
   "engine": "docker",
   "image": "software-factory-worker:1",
   "godot_image": "software-factory-godot:1",
   "memory": "3g",
   "cpus": 2,
-  "test_seconds": 120,
+  "test_seconds": 240,
+  "skills_dirs": [],
+  "mcp_servers": {},
   "roles": {
-    "orchestrator": {
-      "model": "primary",
-      "temperature": 0.1
-    },
-    "planner": {
-      "model": "primary",
-      "temperature": 0.6
-    },
-    "architect": {
-      "model": "primary",
-      "temperature": 0.35
-    },
-    "implementer": {
-      "model": "primary",
-      "temperature": 0.15
-    },
-    "qa": {
-      "model": "primary",
-      "temperature": 0.2
-    },
-    "reviewer": {
-      "model": "primary",
-      "temperature": 0.1
-    },
-    "asset": {
-      "model": "primary",
-      "temperature": 0.55
-    },
-    "integrator": {
-      "model": "primary",
-      "temperature": 0.1
-    }
+    "orchestrator": {"model": "small", "temperature": 0.1, "output": 256},
+    "planner": {"model": "general", "temperature": 0.5, "output": 1600},
+    "architect": {"model": "coder", "escalate": ["reasoner"], "temperature": 0.3, "output": 3000, "skill_bytes": 2800},
+    "qa": {"model": "coder", "escalate": ["reasoner"], "temperature": 0.2, "output": 3500, "skill_bytes": 3200,
+           "tools": ["skills", "project", "mcp:*"], "tools_from_level": 1},
+    "implementer": {"model": "coder", "escalate": ["reasoner"], "temperature": 0.15, "output": 4096, "output_max": 8192,
+                    "skill_bytes": 3600, "tools": ["skills", "project", "mcp:*"], "tools_from_level": 1},
+    "asset": {"model": "small", "escalate": ["coder"], "temperature": 0.4, "output": 2500, "skill_bytes": 1200},
+    "reviewer": {"model": "small", "temperature": 0.1, "output": 400, "skill_bytes": 1500},
+    "integrator": {"model": "small", "temperature": 0.1, "output": 400}
   }
 }

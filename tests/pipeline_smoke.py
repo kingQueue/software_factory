@@ -8,7 +8,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pipeline import Factory
+import pipeline
+from local_sandbox import install
 from runtime import ROOT, config, git
+
+ENGINE = install(pipeline, config(ROOT / "factory.yaml")["image"])
 
 
 class ScriptedRoles:
@@ -18,7 +22,7 @@ class ScriptedRoles:
     def remaining(self):
         return 90
 
-    def ask(self, role, agent, task, fields):
+    def ask(self, role, agent, task, fields, **kw):
         if role == "planner":
             return dict(
                 goals=["greet"],
@@ -113,6 +117,37 @@ class Pipeline(unittest.TestCase):
             resumed = Factory(config(ROOT / "factory.yaml"), root / "run")
             self.assertEqual(resumed.run(), factory.repo)
             resumed.log.db.close()
+
+
+class Stubborn(ScriptedRoles):
+    """Implementer never fixes slice 0; the README slice must still finish."""
+
+    def __init__(self):
+        self.levels = []
+
+    def ask(self, role, agent, task, fields, **kw):
+        if role == "rescope":
+            return dict(action="operator", rationale="needs a human")
+        if role == "implementer":
+            self.levels.append(kw.get("bump", 0))
+            return dict(files=[dict(path="hello.py", content=f"def greet(): return 'bye{len(self.levels)}'\n")])
+        if role == "asset":
+            return dict(files=[dict(path="README.md", content="# Usage\nCall hello.greet().\n")])
+        return super().ask(role, agent, task, fields, **kw)
+
+
+class Blocking(unittest.TestCase):
+    def test_escalates_then_blocks_without_stopping_siblings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            factory = Factory(config(ROOT / "factory.yaml"), Path(tmp) / "run")
+            factory.model = Stubborn()
+            with self.assertRaisesRegex(RuntimeError, "Blocked slices 0"):
+                factory.run("Tiny greeting", "generic")
+            self.assertEqual(factory.log.get("state:1"), "done")
+            self.assertEqual(factory.log.get("state:0"), "blocked")
+            self.assertEqual(factory.model.levels[0], 0)  # cheapest model first
+            self.assertEqual(max(factory.model.levels), 1)  # then one rung up
+            factory.log.db.close()
 
 
 if __name__ == "__main__":

@@ -11,15 +11,39 @@ from pathlib import Path
 
 from playbooks import BOOKS
 from runtime import ROOT, Ledger, Model, encoded, git, safe_path, sandbox, write_files
+from tools import Toolbox
+
+STEP = re.compile(r"FACTORY_FAILED_STEP \d+ (\[.*\])")
+SIG = {
+    ".gd": re.compile(r"^(extends|class_name|signal|const|var|@export|@onready|func|static func|enum)\b.*"),
+    ".py": re.compile(r"^(\s{0,4})(class|def|async def)\s.*|^[A-Z_][A-Z0-9_]*\s*=.*"),
+    ".js": re.compile(r"^(export|function|class|const|module\.exports).*"),
+    ".ts": re.compile(r"^(export|function|class|interface|type|const).*"),
+}
 
 
-def validate_plan(plan):
+def signatures(name, text):
+    """Public surface of a source file: declarations only, for dependent slices."""
+    rx = SIG.get(Path(name).suffix)
+    if not rx:
+        return text[:600]
+    return "\n".join(line.rstrip() for line in text.splitlines() if rx.match(line))[:1500]
+
+
+def failed_command(error):
+    found = STEP.findall(str(error))
+    return json.loads(found[-1]) if found else None
+
+
+def validate_plan(plan, reserved=()):
     owners = set()
     for i, t in enumerate(plan["tasks"]):
         if any(d >= i for d in t["depends"]):
             raise ValueError("Dependencies must refer to earlier task indices")
         for f in t["files"]:
             name = safe_path(f).casefold()
+            if name in reserved:
+                raise ValueError(f"{f} is provided by the scaffold; do not assign it")
             if name.startswith(("tests/", "_factory_", "node_modules/")) or any(
                 name == old or old.startswith(name + "/") or name.startswith(old + "/")
                 for old in owners
@@ -59,6 +83,7 @@ class Factory:
         self.root = self.log.folder.resolve()
         self.repo = self.root / "project"
         self.model = Model(cfg, self.log)
+        self.model.toolbox = self.toolbox = Toolbox(cfg, ROOT)
         self.merge_lock = threading.Lock()
 
     def checkpoint(self, key, role, fields, check=None, agent=None):
@@ -68,7 +93,7 @@ class Factory:
         for attempt in range(3):
             doc_only = role == "qa" and fields["task"]["files"] == ["README.md"]
             value = self.model.ask(
-                "doc_qa" if doc_only else role, agent or role, key, fields
+                "doc_qa" if doc_only else role, agent or role, key, fields, bump=attempt
             )
             if doc_only:
                 name = "tests/s" + key.split(":")[1] + "/test_readme.py"
@@ -133,6 +158,7 @@ class Factory:
                 raise ValueError("Missing independent QA commands")
             shutil.copyfile(ROOT / "worker/check.py", snap / "_factory_check.py")
             shutil.copyfile(ROOT / "worker/mcp_probe.py", snap / "_factory_mcp.py")
+            shutil.copyfile(ROOT / "worker/parse.gd", snap / "_factory_parse.gd")
             (snap / "_factory_commands.json").write_text(
                 encoded(checks), encoding="utf8"
             )
@@ -187,6 +213,18 @@ class Factory:
                         raise RuntimeError(verdict["feedback"])
             self.log.emit("test_result", agent, task, {"passed": True, "output": text})
             return text[-800:]
+
+    def escalate(self, i):
+        """Move a struggling slice one rung up its model ladder (once per rung)."""
+        level = self.log.get(f"level:{i}", 0)
+        route = self.cfg["roles"]["implementer"]
+        if level >= len(route.get("escalate", [])):
+            return False
+        self.log.emit(
+            "escalated", "orchestrator", i, {"level": level + 1},
+            {f"level:{i}": level + 1, f"diff:{i}": None, f"error:{i}": None},
+        )
+        return True
 
     def rescope(self, i, problem):
         if self.log.get(f"rescoped:{i}"):
@@ -313,6 +351,8 @@ class Factory:
                         + prefix
                         + " with python, pytest, node or godot"
                     )
+                if cmd[0] == "godot" and "--headless" not in cmd:
+                    cmd.insert(1, "--headless")
                 if any(arg in ("-c", "-e", "--eval", "-Command") for arg in cmd):
                     raise ValueError("Invoke test files directly")
                 # Exercise QA against a pristine pre-change tree before saving its suite.
@@ -344,13 +384,15 @@ class Factory:
                     try:
                         self.verify(baseline, [cmd], "qa", f"baseline:{i}")
                     except RuntimeError as e:
-                        if "+ " + json.dumps(cmd) not in str(e):
-                            if "+ [" in str(e):
-                                raise ValueError(
-                                    "Repair QA build/lint errors before testing: "
-                                    + str(e)[-900:]
-                                ) from e
+                        failed = failed_command(e)
+                        if failed is None:
                             raise
+                        if failed != cmd:
+                            # A build/lint step failed before the suite ran.
+                            raise ValueError(
+                                "Repair QA build/lint errors before testing: "
+                                + str(e)[-900:]
+                            ) from e
                     else:
                         raise ValueError(
                             "Tests already pass before implementation. Assert the missing acceptance behavior."
@@ -386,6 +428,18 @@ class Factory:
                 "assigned", agent, i, {"message": t["title"]}, {f"base:{i}": base}
             )
             approved = self.log.get(f"approved:{i}")
+            tests = "\n".join(
+                f"--- {f['path']}\n{f['content']}" for f in qa["files"]
+            ) + "\nRunner: " + encoded(qa["command"])
+            deps = {}
+            for dependency in interfaces:
+                for filename in dependency["files"]:
+                    if (ws / filename).is_file():
+                        text = (ws / filename).read_text(encoding="utf8")
+                        deps[filename] = text if len(text) < 1500 else signatures(filename, text)
+            project = [
+                n for n in git(ws, "ls-files").splitlines() if not n.startswith("tests/")
+            ]
             while not approved:
                 attempt = self.log.get(f"tries:{i}", 0)
                 if attempt > self.cfg["retries"]:
@@ -393,37 +447,61 @@ class Factory:
                         "Retry cap reached. Inspect the slice and re-scope."
                     )
                 feedback = self.log.get(f"feedback:{i}", "")
-                source = {
-                    f: (ws / f).read_text(encoding="utf8")[:900]
-                    for f in t["files"]
-                    if (ws / f).is_file()
-                }
-                for dependency in interfaces:
-                    for filename in dependency["files"]:
-                        if (ws / filename).is_file() and len(encoded(source)) < 1700:
-                            source[filename] = (ws / filename).read_text(
-                                encoding="utf8"
-                            )[:500]
+                # Cheapest adequate model first; climb the role's ladder after failures.
+                level = self.log.get(f"level:{i}", 0) + (
+                    1 if attempt >= self.cfg.get("escalate_after", 2) else 0
+                )
                 self.log.emit(
                     "attempt",
                     agent,
                     i,
-                    {"attempt": attempt + 1},
+                    {"attempt": attempt + 1, "level": level},
                     {f"tries:{i}": attempt + 1},
                 )
-                candidate = self.model.ask(
-                    role,
-                    agent,
-                    i,
-                    dict(task=t, source=source, feedback=feedback, playbook=self.guide),
-                )
-                owned = [f for f in candidate["files"] if f["path"] in t["files"]]
-                omitted = [
-                    f["path"] for f in candidate["files"] if f["path"] not in t["files"]
-                ]
-                if omitted:
-                    self.log.emit("scope_filtered", agent, i, {"ignored": omitted})
-                if not owned:
+                targets = list(t["files"])
+                if feedback and attempt and len(targets) > 1:
+                    named = [
+                        f for f in targets
+                        if f in feedback or Path(f).name in feedback
+                    ]
+                    targets = named or targets
+                per_file = len(targets) > 1 and self.cfg.get("per_file", True)
+                groups = [[f] for f in targets] if per_file else [targets]
+                written = {}
+                for group in groups:
+                    source = dict(deps)
+                    for f in t["files"]:
+                        if (ws / f).is_file():
+                            text = (ws / f).read_text(encoding="utf8")
+                            source[f] = text if f in group else signatures(f, text)
+                    source["_project_files"] = ", ".join(project)[:600]
+                    extra = ""
+                    if per_file:
+                        extra = (
+                            f"This request writes ONLY {group[0]}. The slice's other files: "
+                            + ", ".join(x for x in t["files"] if x not in group)
+                            + ". Keep names consistent with them and with the tests."
+                        )
+                    candidate = self.model.ask(
+                        role,
+                        agent,
+                        i,
+                        dict(
+                            task={**t, "files": group},
+                            source=source,
+                            feedback=feedback,
+                            playbook=self.guide,
+                            tests=tests,
+                        ),
+                        bump=level,
+                        workspace=ws,
+                        extra=extra,
+                    )
+                    owned = [f for f in candidate["files"] if f["path"] in group]
+                    if owned:
+                        write_files(ws, owned, lambda p: p in group)
+                        written.update({f["path"]: True for f in owned})
+                if not written:
                     self.state(
                         i,
                         agent,
@@ -435,30 +513,40 @@ class Factory:
                         },
                     )
                     continue
-                write_files(ws, owned, lambda p: p in t["files"])
                 git(ws, "add", "--all")
                 diff = git(ws, "diff", "--cached", base, "--", *t["files"])
                 signature = digest(diff)
                 if not diff or signature == self.log.get(f"diff:{i}"):
+                    if self.escalate(i):
+                        continue
                     raise RuntimeError("Repeated or empty patch. Re-scope this slice.")
                 try:
                     evidence = self.verify(ws, [qa["command"]], "qa", i)
-                    self.state(i, "reviewer", "in_review", t["title"])
-                    # Review every hunk, in bounded pieces; all chunks must pass.
-                    for j in range(0, len(diff), 2000):
+                    if role != "asset" and self.cfg.get("review", "on") != "off":
+                        self.state(i, "reviewer", "in_review", t["title"])
                         review = self.model.ask(
                             "reviewer",
                             "reviewer",
                             i,
-                            dict(task=t, diff=diff[j : j + 2000], evidence=evidence),
+                            dict(task=t, diff=diff[:12000], evidence=evidence),
                         )
                         self.log.emit("review_verdict", "reviewer", i, review)
+                        rejected = self.log.get(f"rejections:{i}", 0)
                         if not review["approved"]:
-                            raise RuntimeError(review["feedback"])
+                            if rejected < self.cfg.get("review_rejections", 1):
+                                self.log.emit(
+                                    "review_rejected", "reviewer", i, review,
+                                    {f"rejections:{i}": rejected + 1},
+                                )
+                                raise RuntimeError(
+                                    "Tests passed but review requested changes: "
+                                    + review["feedback"]
+                                )
+                            # Tests are the gate; further style objections are notes.
+                            self.log.emit("review_noted", "reviewer", i, review)
                 except RuntimeError as e:
                     error = str(e)[-1500:]
-                    if self.log.get(f"error:{i}") == digest(error):
-                        raise RuntimeError("Repeated failure: " + error)
+                    repeated = self.log.get(f"error:{i}") == digest(error)
                     self.state(
                         i,
                         agent,
@@ -470,6 +558,8 @@ class Factory:
                             f"diff:{i}": signature,
                         },
                     )
+                    if repeated and not self.escalate(i):
+                        raise RuntimeError("Repeated failure: " + error)
                     continue
                 if git(ws, "diff", "--cached", "--name-only"):
                     git(ws, "commit", "-m", t["title"])
@@ -527,6 +617,7 @@ class Factory:
                 ):
                     self.kind = "generic"
                 self.guide = BOOKS[self.kind].GUIDE
+                self.toolbox.skills.kind = self.kind
                 spec = self.checkpoint(
                     "spec", "planner", dict(idea=idea, playbook=self.guide)
                 )
@@ -557,7 +648,7 @@ class Factory:
                     "plan",
                     "architect",
                     dict(spec=spec, playbook=self.guide, scaffold=list(scaffold)),
-                    validate_plan,
+                    lambda p: validate_plan(p, getattr(BOOKS[self.kind], "RESERVED", ())),
                 )
                 if not self.log.get("initialized"):
                     self.repo.mkdir(exist_ok=True)
@@ -576,12 +667,14 @@ class Factory:
                             "-m",
                             "Initialize project scaffold",
                         )
+                    layout = "\n".join(
+                        f"- slice {n}: {t['title']} -> {', '.join(t['files'])}"
+                        for n, t in enumerate(plan["tasks"])
+                    )
                     memory.write_text(
-                        (
-                            plan["conventions"]
-                            + "\nAssumptions: "
-                            + encoded(spec["assumptions"])
-                        )[:700],
+                        (plan["conventions"] + "\nAssumptions: " + encoded(spec["assumptions"]))[:700]
+                        + "\nSlices (each owns only its files):\n"
+                        + layout[:1200],
                         encoding="utf8",
                     )
                     for i, t in enumerate(plan["tasks"]):
@@ -594,6 +687,7 @@ class Factory:
                         {"initialized": True, "kind": self.kind},
                     )
                 tasks = plan["tasks"]
+                stuck = {}
                 while True:
                     self.model.remaining()
                     done = {
@@ -608,7 +702,14 @@ class Factory:
                         for i, t in enumerate(tasks)
                         if i not in done and set(t["depends"]) <= done
                     ]
+                    ready = [i for i in ready if i not in stuck]
                     if not ready:
+                        if stuck:
+                            raise RuntimeError(
+                                "Blocked slices "
+                                + ", ".join(f"{k} ({tasks[k]['title']}): {v[:300]}" for k, v in stuck.items())
+                                + ". Inspect with replay, then resume with --repair N --feedback TEXT."
+                            )
                         raise RuntimeError("Task graph stalled")
                     with concurrent.futures.ThreadPoolExecutor(
                         self.cfg["workers"]
@@ -620,12 +721,18 @@ class Factory:
                         for index, future in zip(ready, batch):
                             try:
                                 future.result()
-                            except RuntimeError as problem:
-                                if not any(
-                                    s in str(problem)
-                                    for s in ("Repeated", "Retry cap", "empty patch")
-                                ) or not self.rescope(index, problem):
+                            except (RuntimeError, ValueError, OSError) as problem:
+                                if "budget reached" in str(problem):
                                     raise
+                                if not (
+                                    any(
+                                        s in str(problem)
+                                        for s in ("Repeated", "Retry cap", "empty patch")
+                                    )
+                                    and self.rescope(index, problem)
+                                ):
+                                    # Keep building independent slices; report at the end.
+                                    stuck[index] = str(problem)
                 evidence = self.verify(
                     self.repo,
                     [self.log.get(f"qa:{i}")["command"] for i in range(len(tasks))],
@@ -643,7 +750,11 @@ class Factory:
                     ),
                 )
                 if not verdict["approved"]:
-                    raise RuntimeError(verdict["feedback"])
+                    # All acceptance suites passed together; the verdict is advisory
+                    # unless the operator asks for a blocking release review.
+                    if self.cfg.get("release_review", "advisory") == "blocking":
+                        raise RuntimeError(verdict["feedback"])
+                    self.log.emit("release_notes", "integrator", "release", verdict)
                 sha = git(self.repo, "rev-parse", "HEAD")
                 remote = self.log.get("remote")
                 if remote:

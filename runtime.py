@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
@@ -32,15 +33,28 @@ def config(path):
 
         cfg = yaml.safe_load(source)
     u = urlsplit(cfg["endpoint"])
-    if (
-        u.scheme not in ("https", "http")
-        or u.username
-        or u.password
-        or not (
-            u.hostname == "localhost" or ipaddress.ip_address(u.hostname).is_loopback
-        )
+
+    def loopback(host):
+        try:
+            return host == "localhost" or ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            return False
+
+    if u.scheme not in ("https", "http") or u.username or u.password:
+        raise ValueError("Inference endpoint must be http(s) without credentials")
+    if not loopback(u.hostname) and not (
+        cfg.get("allow_remote_endpoint") and u.scheme == "https"
     ):
-        raise ValueError("Inference endpoint must use a loopback address")
+        raise ValueError(
+            "Inference endpoint must use a loopback address "
+            "(set allow_remote_endpoint for an https API)"
+        )
+    if cfg.get("api", "openai") not in ("openai", "ollama"):
+        raise ValueError("api must be openai or ollama")
+    for name, route in cfg["roles"].items():
+        for alias in [route["model"], *route.get("escalate", [])]:
+            if alias not in cfg["models"]:
+                raise ValueError(f"Role {name} uses unknown model alias {alias}")
     for k in (
         "concurrency",
         "workers",
@@ -111,13 +125,54 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ValueError("Endpoint redirects disabled")
 
 
+THINK = re.compile(r"<think>.*?</think>", re.S)
+TRIM = "\n...[trimmed]...\n"
+# Fields that may be shortened to fit the context window, most expendable first.
+EXPENDABLE = ("playbook", "notes", "evidence", "interfaces", "source", "tests", "feedback", "spec", "diff", "failure", "slices")
+
+
+def shape(schema):
+    """Compact type sketch of a schema; constrained decoding enforces the exact form."""
+    if "enum" in schema:
+        return "|".join(map(str, schema["enum"]))
+    t = schema["type"]
+    t = t if isinstance(t, str) else next(k for k in t if k != "null") + "?"
+    if t == "object":
+        return "{" + ",".join(f'"{k}":{shape(v)}' for k, v in schema["properties"].items()) + "}"
+    if t == "array":
+        return "[" + shape(schema["items"]) + ",...]"
+    return t
+
+
+def parse_reply(text):
+    text = THINK.sub("", text or "").strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[-1].rsplit("```", 1)[0]
+    start = text.find("{")
+    return json.loads(text[start:] if start > 0 else text)
+
+
+def shorten(text, size):
+    if len(text) <= size:
+        return text
+    head = int(size * 0.6)
+    return text[:head] + TRIM + text[len(text) - (size - head - len(TRIM)) :]
+
+
 class Model:
+    """Typed, budgeted gateway to the inference server.
+
+    Roles start on their configured (cheapest adequate) model and move up the
+    route's escalation ladder only when the pipeline asks for it (bump > 0)."""
+
     def __init__(self, cfg, log):
         self.cfg, self.log = cfg, log
         self.slots = threading.BoundedSemaphore(cfg["concurrency"])
         self.http = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), NoRedirect()
         )
+        self.toolbox = None
+        self.no_think = set()
 
     def remaining(self):
         t = self.log.get("start") + self.cfg["wall_seconds"] - time.time()
@@ -125,7 +180,39 @@ class Model:
             raise RuntimeError("Run wall-clock budget reached")
         return t
 
-    def ask(self, role, agent, task, fields, image=None):
+    def route(self, role, bump=0):
+        route = dict(self.cfg["roles"][{"rescope": "architect", "doc_qa": "qa"}.get(role, role)])
+        ladder = [route["model"], *route.get("escalate", [])]
+        route["alias"] = ladder[min(bump, len(ladder) - 1)]
+        route["tier"] = min(bump, len(ladder) - 1)
+        route["context"] = min(self.cfg["context"], route.get("context", self.cfg["context"]))
+        route["output"] = min(self.cfg["output"], route.get("output", self.cfg["output"]))
+        return route
+
+    def tokens(self, text):
+        # Conservative bytes-per-token estimate; calibrate() only ever lowers it.
+        return int(len(text.encode()) / self.log.get("bytes_per_token", 3.0)) + 8
+
+    def calibrate(self, sent_bytes, prompt_tokens):
+        if prompt_tokens and prompt_tokens > 64:
+            ratio = max(2.0, 0.95 * sent_bytes / prompt_tokens)
+            with self.log.lock:
+                if ratio < self.log.get("bytes_per_token", 3.0):
+                    self.log.emit("calibrated", "orchestrator", "model", {"bytes_per_token": ratio}, {"bytes_per_token": ratio})
+
+    def fit(self, system, fields, budget):
+        """Shorten expendable fields (head and tail kept) until the prompt fits."""
+        fields = dict(fields)
+        while self.tokens(system) + self.tokens(encoded(fields)) > budget:
+            over = (self.tokens(system) + self.tokens(encoded(fields)) - budget) * 4
+            names = [k for k in EXPENDABLE if k in fields and len(fields[k]) > 240]
+            if not names:
+                raise ValueError("Prompt cannot fit the context window; split this slice or raise context")
+            k = max(names, key=lambda n: len(fields[n]))
+            fields[k] = shorten(fields[k], max(200, min(len(fields[k]) - over, int(len(fields[k]) * 0.7))))
+        return fields
+
+    def ask(self, role, agent, task, fields, image=None, bump=0, workspace=None, extra=""):
         fields = {k: v if isinstance(v, str) else encoded(v) for k, v in fields.items()}
         validate(fields, input_schema(role))
         import copy
@@ -140,125 +227,148 @@ class Model:
             schema["properties"]["files"]["items"]["properties"]["path"].update(
                 pattern=rf"^tests/s{index}/(test_[A-Za-z0-9_]+[.](py|js|ts|gd)|cases[.]json)$"
             )
+        route = self.route(role, bump)
         memory = (self.log.folder / "memory.md").read_text(encoding="utf8")
-        system = (
-            PROMPTS[role]
-            + " Return exactly one JSON object matching "
-            + encoded(schema)
-            + "\nProject memory:\n"
-            + memory
-        )
-        library = Path(self.cfg.get("docs", ROOT / "docs"))
-        if not library.is_absolute():
-            library = ROOT / library
-        terms = set(re.findall(r"[a-z]{4,}", encoded(fields).lower()))
-        matches = []
-        if role not in ("orchestrator", "planner") and library.is_dir():
-            for path in sorted(library.glob("*.md")):
-                if path.stat().st_size > 262144:
-                    continue
-                for paragraph in path.read_text(encoding="utf8").split("\n\n"):
-                    score = len(
-                        terms.intersection(re.findall(r"[a-z]{4,}", paragraph.lower()))
-                    )
-                    if score:
-                        matches.append((score, path.name, paragraph))
-        if matches:
-            _, name, excerpt = max(matches)
-            system += "\nLocal reference (" + name + "): " + excerpt[:380]
+        system = PROMPTS[role] + "\nReply with ONE JSON object shaped " + shape(schema) + "\nProject memory:\n" + memory
+        budget = route["context"] - route["output"] - 96 - (700 if image else 0)
+        if self.toolbox and route.get("skill_bytes", 0):
+            text = encoded(fields)
+            skill = self.toolbox.skills.select(role, text, route["skill_bytes"])
+            if skill and self.tokens(system + skill) + self.tokens(text) < budget:
+                system += "\n" + skill
+        if extra:
+            system += "\n" + extra
+        if (
+            self.toolbox
+            and route.get("tools")
+            and bump >= route.get("tools_from_level", 0)
+            and role not in ("orchestrator", "doc_qa")
+        ):
+            notes = self.toolbox.gather(self, route, agent, task, PROMPTS[role], fields, workspace)
+            if notes:
+                system += "\nResearch notes from tools:\n" + notes[: route.get("notes_bytes", 2400)]
+        fields = self.fit(system, fields, budget)
         messages = [
             dict(role="system", content=system),
             dict(role="user", content=encoded(fields)),
         ]
-        route = self.cfg["roles"][
-            {"rescope": "architect", "doc_qa": "qa"}.get(role, role)
-        ]
-        context = min(self.cfg["context"], route.get("context", self.cfg["context"]))
-        output = min(self.cfg["output"], route.get("output", self.cfg["output"]))
+        output = route["output"]
         for attempt in range(3):
-            self.log.emit("queued", agent, task, {"role": role})
-            with self.slots:
-                # Byte fallback is conservative for byte-level Qwen tokenizers. Reserve template overhead.
-                bound = (
-                    sum(len(m["content"].encode()) + 32 for m in messages)
-                    + 128
-                    + output
-                )
-                if image:
-                    bound += 2048
-                if bound > context:
-                    raise ValueError(
-                        f"{role} needs a smaller slice: context limit exceeded ({bound})"
-                    )
-                with self.log.lock:
-                    total = self.log.get("charged", 0) + bound
-                    calls = self.log.get("calls", 0) + 1
-                    if (
-                        total > self.cfg["token_budget"]
-                        or calls > self.cfg["iterations"]
-                    ):
-                        raise RuntimeError("Global inference budget reached")
-                    self.log.emit(
-                        "model_started",
-                        agent,
-                        task,
-                        {"role": role},
-                        {"charged": total, "calls": calls},
-                    )
-                data = dict(
-                    model=self.cfg["models"][route["model"]],
-                    messages=messages,
-                    temperature=route["temperature"],
-                    max_tokens=output,
-                    stream=False,
-                    response_format={"type": "json_object"},
-                )
-                if self.cfg.get("structured_mode", "json_schema") == "json_schema":
-                    data["response_format"] = {
-                        "type": "json_schema",
-                        "json_schema": {"name": role + "_response", "schema": schema},
-                    }
-                if image:
-                    data["messages"] = [
-                        *messages,
-                        dict(
-                            role="user",
-                            content=[
-                                dict(
-                                    type="image_url",
-                                    image_url=dict(
-                                        url="data:image/png;base64," + image
-                                    ),
-                                )
-                            ],
-                        ),
-                    ]
-                req = urllib.request.Request(
-                    self.cfg["endpoint"].rstrip("/") + "/chat/completions",
-                    data=encoded(data).encode(),
-                    headers={"Content-Type": "application/json"},
-                )
-                with self.http.open(
-                    req, timeout=min(self.cfg["request_seconds"], self.remaining())
-                ) as r:
-                    reply = json.loads(r.read(2_000_000))
-                self.log.emit(
-                    "model_finished", agent, task, {"usage": reply.get("usage", {})}
-                )
+            reply = self.chat(route, agent, task, role, messages, output, schema=schema, image=image)
             try:
-                value = json.loads(reply["choices"][0]["message"]["content"])
+                if reply["done"] == "length":
+                    grown = min(route.get("output_max", output), 2 * output)
+                    if grown > output and self.tokens(encoded(messages)) + grown + 96 <= route["context"]:
+                        output = grown
+                    raise ValueError(
+                        "the reply was cut off at the output limit. Be more concise: shorter code, fewer comments"
+                    )
+                value = parse_reply(reply["content"])
                 validate(value, schema)
                 return value
             except (KeyError, TypeError, ValueError, IndexError) as exc:
-                self.log.emit("schema_error", agent, task, {"message": str(exc)})
+                self.log.emit("schema_error", agent, task, {"message": str(exc)[:300]})
                 messages = messages[:2] + [
-                    dict(
-                        role="user",
-                        content="Regenerate the complete response. Validation failed: "
-                        + str(exc)[:300],
-                    )
+                    dict(role="user", content="Regenerate the complete response. Validation failed: " + str(exc)[:300])
                 ]
         raise ValueError("Structured output failed three validation attempts")
+
+    def chat(self, route, agent, task, role, messages, output, schema=None, image=None, tools=None):
+        """One budgeted request. Returns content, tool calls, stop reason and usage."""
+        self.log.emit("queued", agent, task, {"role": role, "model": route["alias"]})
+        with self.slots:
+            bound = self.tokens(encoded(messages)) + output + (700 if image else 0)
+            if bound > route["context"]:
+                raise ValueError(f"{role} prompt exceeds context ({bound} > {route['context']})")
+            with self.log.lock:
+                used = self.log.get("charged", 0) + bound
+                calls = self.log.get("calls", 0) + 1
+                if used > self.cfg["token_budget"] or calls > self.cfg["iterations"]:
+                    raise RuntimeError("Global inference budget reached")
+                self.log.emit(
+                    "model_started", agent, task,
+                    {"role": role, "model": route["alias"], "tier": route["tier"]},
+                    {"charged": used, "calls": calls},
+                )
+            spec = self.cfg["models"][route["alias"]]
+            spec = spec if isinstance(spec, dict) else dict(name=spec)
+            name = spec["name"]
+            ollama = self.cfg.get("api", "openai") == "ollama"
+            base = self.cfg["endpoint"].rstrip("/")
+            if ollama:
+                msgs = [dict(m) for m in messages]
+                if image:
+                    msgs.append(dict(role="user", content="Inspect this frame.", images=[image]))
+                data = dict(
+                    model=name, messages=msgs, stream=False,
+                    options=dict(num_ctx=route["context"], num_predict=output, temperature=route["temperature"]),
+                )
+                if name not in self.no_think:
+                    data["think"] = bool(spec.get("think", route.get("think", False)))
+                if schema:
+                    data["format"] = schema
+                if tools:
+                    data["tools"] = tools
+                url = base + "/api/chat"
+            else:
+                msgs = list(messages)
+                if image:
+                    msgs.append(dict(role="user", content=[dict(type="image_url", image_url=dict(url="data:image/png;base64," + image))]))
+                data = dict(model=name, messages=msgs, temperature=route["temperature"], max_tokens=output, stream=False)
+                if schema:
+                    data["response_format"] = (
+                        {"type": "json_schema", "json_schema": {"name": role + "_response", "schema": schema}}
+                        if self.cfg.get("structured_mode", "json_schema") == "json_schema"
+                        else {"type": "json_object"}
+                    )
+                if tools:
+                    data["tools"] = tools
+                url = base + "/chat/completions"
+            headers = {"Content-Type": "application/json"}
+            if self.cfg.get("api_key_env") and os.environ.get(self.cfg["api_key_env"]):
+                headers["Authorization"] = "Bearer " + os.environ[self.cfg["api_key_env"]]
+            body = encoded(data).encode()
+            try:
+                with self.http.open(
+                    urllib.request.Request(url, data=body, headers=headers),
+                    timeout=min(self.cfg["request_seconds"], self.remaining()),
+                ) as r:
+                    raw = json.loads(r.read(4_000_000))
+            except urllib.error.HTTPError as e:
+                detail = e.read(2000).decode("utf8", "replace")
+                if ollama and "think" in detail and name not in self.no_think:
+                    self.no_think.add(name)
+                    return self.chat(route, agent, task, role, messages, output, schema, image, tools)
+                raise RuntimeError(f"Inference server error {e.code}: {detail[:400]}") from None
+            if ollama:
+                msg = raw.get("message", {})
+                usage = dict(prompt_tokens=raw.get("prompt_eval_count", 0), completion_tokens=raw.get("eval_count", 0))
+                done = raw.get("done_reason", "stop")
+                calls_ = [
+                    dict(id=str(i), name=c["function"]["name"], arguments=c["function"].get("arguments") or {})
+                    for i, c in enumerate(msg.get("tool_calls") or [])
+                ]
+            else:
+                choice = raw["choices"][0]
+                msg = choice["message"]
+                usage = raw.get("usage", {})
+                done = choice.get("finish_reason") or "stop"
+                calls_ = []
+                for c in msg.get("tool_calls") or []:
+                    args = c["function"].get("arguments") or "{}"
+                    calls_.append(dict(id=c.get("id", ""), name=c["function"]["name"], arguments=json.loads(args) if isinstance(args, str) else args))
+            actual = (usage.get("prompt_tokens") or 0) + (usage.get("completion_tokens") or 0)
+            with self.log.lock:
+                self.log.emit(
+                    "model_finished", agent, task, {"usage": usage, "model": route["alias"], "done": done},
+                    {
+                        "charged": self.log.get("charged", 0) - bound + (actual or bound),
+                        "tokens_in": self.log.get("tokens_in", 0) + (usage.get("prompt_tokens") or 0),
+                        "tokens_out": self.log.get("tokens_out", 0) + (usage.get("completion_tokens") or 0),
+                    },
+                )
+            self.calibrate(len(encoded(messages).encode()), usage.get("prompt_tokens"))
+            return dict(content=msg.get("content") or "", tool_calls=calls_, done=done, usage=usage, message=msg)
 
 
 def safe_path(name):

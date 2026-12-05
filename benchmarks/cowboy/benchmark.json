@@ -1,0 +1,8 @@
+{
+  "name": "cowboy",
+  "playbook": "godot",
+  "idea": "Make a small roguelike 2D top-down pixel-art game in Godot about a cowboy. The cowboy walks through a western town, collects items, shoots outlaw enemies, and chats with the townsfolk, who give him quests to complete. Each run generates a new town layout. Show health, items, gold and the current quest on a HUD. Include a README with the controls.",
+  "probe": "probe.gd",
+  "pass_score": 0.85,
+  "budgets": {"token_budget": 4000000, "wall_seconds": 25200, "iterations": 800}
+}

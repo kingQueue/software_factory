@@ -1,102 +1,131 @@
 # Software Factory
 
-Turn a plain-language idea into a local Git project with independent acceptance tests, reviewed commits and a live pixel-art lab. The controller runs on the host. Ollama or another loopback OpenAI-compatible service supplies inference. Generated programs and test commands run inside disposable Linux containers.
+Turn a plain-language idea into a local Git project with independent acceptance tests, reviewed commits and a live pixel-art lab. The controller runs on the host. Ollama (or another OpenAI-compatible server) supplies inference. Generated programs and tests run inside disposable, network-less Linux containers.
 
-## Start on this Windows machine
+## Quick start (Windows, PowerShell)
 
-Open PowerShell in this folder. Start Docker Desktop and the local Ollama service. The worker images were built during setup.
+1. Start Docker Desktop and Ollama, and pull the models named in **factory.yaml** (see [Models](#models-and-cost-routing)).
+2. Build the worker images once (needs internet):
+   ```powershell
+   docker build -t software-factory-worker:1 -f worker/Dockerfile worker
+   docker build -t software-factory-godot:1 -f worker/Godot.Dockerfile worker
+   ```
+3. Check the setup, then run something:
+   ```powershell
+   .\factory.ps1 doctor
+   .\factory.ps1 run 'Make a Python CLI that counts words in a UTF-8 file and reports the five most frequent words.'
+   .\factory.ps1 lab RUN_ID        # live floor in the browser, in a second terminal
+   ```
 
-```powershell
-.\factory.ps1 run 'Make a Python CLI that counts words in a UTF-8 file and reports the five most frequent words.'
-```
-
-The command prints a run ID. Use a second terminal to open the live floor. Open the localhost address printed by the command.
-
-```powershell
-.\factory.ps1 lab RUN_ID
-```
-
-The completed repository is under `runs/RUN_ID/project`. Each slice has its own branch, QA suite and milestone tag. The controller prints the repository path after release. Running the lab for a finished run rebuilds the floor from its recorded events. The feed includes real test output and review verdicts.
-
-```powershell
-.\factory.ps1 replay RUN_ID
-.\factory.ps1 resume RUN_ID
-.\factory.ps1 resume RUN_ID --answer 'Use Python and a local SQLite database.'
-.\factory.ps1 resume RUN_ID --repair 0 --feedback 'Use the documented function signature and handle the empty input case.'
-```
-
-Use `--answer` for a blocking planner question. Use `--repair` after inspecting a blocked slice's feedback. It grants that slice a fresh retry allowance. Add `--redo-qa` to regenerate the QA suite after correcting an acceptance-contract issue. Global budgets still apply. Increase a budget deliberately in the supplied configuration before resuming a run that exhausted it. The wall-clock budget includes downtime.
-
-### Git delivery
-
-Supply an existing remote you can push to. Configure Git credentials on the host. The publisher pushes only the verified release SHA to `refs/heads/factory/RUN_ID`. A repeated push of the same commit is idempotent. Publication uses ordinary fast-forward rules. Milestone tags are local.
+The finished repository is under `runs/RUN_ID/project`. Each slice has its own branch, QA suite and milestone tag. On other platforms use `python factory.py` with the same arguments. Global flags such as `--runs DIRECTORY` and `--config FILE` go before the command.
 
 ```powershell
-.\factory.ps1 run 'Build a searchable notes MCP server in TypeScript.' --playbook mcp-typescript --remote https://github.com/YOUR-ACCOUNT/YOUR-REPO.git
-.\factory.ps1 publish RUN_ID --remote git@github.com:YOUR-ACCOUNT/YOUR-REPO.git
+.\factory.ps1 replay RUN_ID                     # full event log, including test output
+.\factory.ps1 resume RUN_ID                     # continue after an interruption or a blocked slice
+.\factory.ps1 resume RUN_ID --answer 'Use Python and SQLite.'
+.\factory.ps1 resume RUN_ID --repair 0 --feedback 'Use the documented signature.' [--redo-qa]
+.\factory.ps1 publish RUN_ID --remote git@github.com:YOU/REPO.git
 ```
 
-### Runtime and model setup
-
-Python 3.10+, Git, a local inference server and Docker or Podman are required. The default configuration is JSON-form YAML and reads with the Python standard library. Install PyYAML in the controller environment to use conventional indented YAML. The Windows launcher detects the Python installation used for acceptance testing. On another platform use `python factory.py` with the same arguments. Global flags such as `--runs DIRECTORY` and `--config FILE` go before the command.
-
-The discovered Windows 11 Pro machine has a Ryzen 7 5800X, about 63.9 GiB of physical RAM and a Radeon RX 9060 XT with about 15.9 GiB reported by the display driver. Both installed model tags and their role aliases are in **factory.yaml**. Ollama reported 30.5B parameters and Q4_K_M for both. Each local weights layer is 18.56 GB, about 17.28 GiB. All experts occupy storage even though each token uses a subset.
-
-Setup created a dedicated Ollama serving alias that reuses the installed coding weights and requests an 8,192-token context. On a different installation either select your existing serving tag in the config or create the alias from the installed coding tag with `PARAMETER num_ctx 8192` in an Ollama Modelfile.
-
-The default shares the coding model across roles, uses 8,192 tokens per context, caps each response at 2,400 tokens and admits one inference request at a time. Two independent slices can still overlap Git, QA and review work. The approximate FP16 key/value cache per active sequence is 2 × 48 layers × 4 KV heads × 128 values × 2 bytes × 8,192 tokens = 768 MiB. Weights plus one cache need roughly 18.0 GiB before computation buffers and allocator overhead. Allow RAM offload on this machine. GPU placement and actual context allocation are backend settings. During verification `ollama ps` reported an 8,192-token context and 1% CPU / 99% GPU placement for the serving alias. [Model configuration](https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct/blob/main/config.json)
-
-Change `endpoint` and the model aliases in **factory.yaml** to switch backends. Set the serving context to at least 8,192 per sequence. For Ollama this is the server's `OLLAMA_CONTEXT_LENGTH` setting. An existing service must restart to adopt a changed environment. The factory does not change global server settings. For two-model operation change the planner, architect and reviewer routes to the planning alias. For a small routing model, add its local tag under `models` and select its alias for `orchestrator`. To allow parallel inference, increase both the backend's parallel slots and the factory concurrency limit after checking memory. The default requests native JSON Schema decoding. Set `structured_mode` to `json_object` for backends offering JSON mode only. Both paths validate replies locally. Individual role routes can lower `context` and `output`. Role prompts and typed envelopes are in **contracts.py**.
-
-### Installation on another machine
-
-Build the runtime images once with internet access. The Dockerfiles are the package allowlist. Build-time downloads include the base OS, SDKs and Godot binary. A run always requests an existing local image with pulling disabled. Extend an image for an additional toolchain or locally mirrored package, then select its tag in the configuration.
+## The benchmark: a cowboy roguelike in Godot
 
 ```powershell
-docker build -t software-factory-worker:1 -f worker/Dockerfile worker
-docker build -t software-factory-godot:1 -f worker/Godot.Dockerfile worker
+.\factory.ps1 bench cowboy
+.\factory.ps1 bench cowboy --id RUN_ID --probe-only   # re-score an existing run
 ```
+
+`bench` feeds the factory the idea in **benchmarks/cowboy/benchmark.json**: a top-down pixel-art roguelike in which a cowboy walks a procedurally generated western town, collects items, shoots outlaws, and chats with townsfolk who give him quests. When the run ends, an independent probe (**benchmarks/cowboy/probe.gd**, never shown to the agents) loads the released game headless and checks 17 behaviours. They cover the player, NPCs, enemies and items existing; movement through real input actions; shooting; damage and death; bullets hitting enemies; picking items up; NPC chat; quests in `GameState`; different layouts for different seeds; and no script errors over 30 seconds of play. The report is written to `runs/RUN_ID/bench.json` with the score, token counts, model calls and wall time. The benchmark passes at 85% with a clean release.
+
+A hand-written reference game in **benchmarks/cowboy/reference** scores 17/17 and is used only by the tests to keep the probe honest.
+
+## Models and cost routing
+
+**factory.yaml** maps short aliases to model tags and gives every role the cheapest model that can usually do the job:
+
+| Alias | Default tag | Used by |
+|---|---|---|
+| `small` | `qwen4:4b` | orchestrator, reviewer, integrator, README/asset writing |
+| `coder` | `qwen4-coder` | architect, QA, implementers |
+| `general` | `qwen4` | product planner |
+| `reasoner` | `qwen4` with thinking on | escalation rung for architect, QA and implementers |
+
+A role moves up its `escalate` ladder only when it is struggling: after `escalate_after` failed attempts, on a repeated identical failure or empty patch, and on each retry of a rejected QA or plan contract. Escalated attempts also unlock tool research (see below). Set the tags to whatever `ollama list` shows on your machine. `doctor` flags any tag the server doesn't have. A model entry can be a plain tag or `{"name": TAG, "think": true}`.
+
+`"api": "ollama"` talks to Ollama's native `/api/chat`. Each request sets `num_ctx` (so no custom Modelfile alias is needed), `num_predict`, the JSON schema as `format` and `think`. Use `"api": "openai"` with an `/v1` endpoint for llama.cpp, LM Studio, vLLM and similar. The endpoint must be loopback unless you set `"allow_remote_endpoint": true` with an `https` URL. Then `api_key_env` names the environment variable holding the key.
+
+Context defaults to 16,384 tokens with a 4,096-token reply. Prompts are measured with a conservative bytes-per-token estimate that tightens automatically from the server's reported usage. When a prompt is too big, the least important fields (playbook text, evidence, dependency source, old feedback) are trimmed, keeping head and tail, instead of failing the run. A reply cut off at the output limit is retried with a larger allowance up to `output_max`. The token budget is charged with actual usage reported by the server.
+
+## Skills and MCP tools
+
+**Skills** live in **skills/NAME/SKILL.md**, with front matter giving `name`, `description` and optional `playbooks` / `roles` lists. They use the same layout as Claude skills, so you can add your own or point `skills_dirs` at more folders. Before each request, the most relevant applicable skills are put into the prompt, up to the role's `skill_bytes`. The bundled skills cover Godot 4 GDScript pitfalls, headless Godot tests, a top-down game architecture, Python, Node and MCP servers. The Godot patterns in them are exercised by the test suite on Godot 4.4.1.
+
+**Tools.** A role whose route lists `tools` gets a bounded research phase (`tool_rounds`, default 3) before it answers. Research starts at `tools_from_level`, by default only after escalation. Available tools:
+
+- `skills`: `read_skill`
+- `project`: read-only `list_files`, `read_file` and `search_project` over the slice worktree
+- `mcp:NAME` or `mcp:*`: every tool of MCP servers configured under `mcp_servers`
+
+The MCP client is built in (stdio, standard library only). Example:
+
+```json
+"mcp_servers": {
+  "godot-docs": {"command": ["npx.cmd", "-y", "some-godot-docs-mcp"], "tools": ["search_docs"], "timeout": 60}
+}
+```
+
+MCP servers run on the host with your permissions, so only configure ones you trust. Generated code still never runs outside the sandbox.
 
 ## Work and verification
 
-| Agent | Input and authority | Deliverable |
-|---|---|---|
-| Orchestrator | Idea, DAG, budgets and checkpoints | Selects playbook, schedules ready slices and records blocks |
-| Product Planner | Idea, playbook and operator clarification | Goals, exclusions, assumptions and measurable criteria |
-| Architect | Spec and scaffold | Disjoint file ownership, interfaces and dependencies |
-| Implementers | Owned files, dependency excerpts, tests' failure output | Candidate changes in individual Git worktrees |
-| QA | Acceptance criteria and interface contracts before implementation | Independent test scripts, fixtures and runner argv |
-| Reviewer | Actual patch chunks, criteria and observed test results | Approval or specific repair feedback |
-| Asset / Content | Assigned paths and conventions | Original procedural content or project documentation |
-| Integrator | Approved commits, suite output and release criteria | Merged repository, milestone tags and verified release SHA |
+| Agent | Deliverable |
+|---|---|
+| Orchestrator | Chooses the playbook, schedules ready slices, records blocks |
+| Product Planner | Goals, exclusions, assumptions and measurable criteria |
+| Architect | Slices with disjoint file ownership, exact interfaces and dependencies |
+| QA | Independent tests written before implementation, proven to fail on the baseline |
+| Implementers | One file per request, written against the QA tests and dependency signatures |
+| Reviewer | Blocks only on concrete defects, once per slice; afterwards its notes are recorded |
+| Integrator | Runs every suite together and releases; its verdict is advisory unless `release_review` is `blocking` |
 
-The controller checks each structured input and output. Schema errors trigger up to two regenerations. Every model request includes shared project memory and a bounded relevant excerpt from the local Markdown library under **docs/**. Limit planning and implementation to compact slices. The prompt gate uses a conservative UTF-8 byte bound plus template headroom and reserves the full response allowance before dispatch. Context overflow blocks the request. SQLite serializes global token reservations and iteration charges before requests begin.
+How a slice is driven:
 
-QA runs its tests on the baseline to establish a failing acceptance condition. Implementers cannot submit changes to tests. The worker checks compilation, applicable lint rules and the acceptance command. Real failures and rejected reviews return to the implementer. The default allows one initial patch and three retries. Repeated errors or diffs trigger Architect diagnosis earlier. The Architect can issue one bounded re-scope for an implementation or test-contract defect. A replacement QA suite must independently fail against the baseline before work resumes. Further unresolved failures block the slice for operator input. The integrator serializes merges and runs all accepted suites together before release. Path overlap is rejected at planning time. Unexpected Git conflicts are recorded for operator inspection.
+1. QA's suite must fail on the pre-change tree at the suite itself, not at a lint step. Each failed sandbox step is marked, so this check doesn't depend on log output surviving truncation.
+2. Implementers see the actual tests, the current text of the file being written, and the declarations (functions, classes, signals, vars) of dependency files and sibling files.
+3. Multi-file slices are generated one file per request, which avoids truncated JSON. On repair, only the files named in the failure are regenerated; if none are named, the whole slice is.
+4. Failures go back as feedback. Repeated identical failures escalate the model before the Architect re-scopes once. A slice that is still stuck is marked blocked, but independent slices keep going. The run then stops with a summary, and `resume --repair` gives the slice a new attempt with your guidance.
 
-Every durable checkpoint and corresponding event share a SQLite transaction. Checkpoints recover the plan, approved commits, attempts, QA suites, usage and release decision. The dashboard and JSON-lines replay read the same append-only event table. An OS file lock prevents two run controllers from integrating the same run simultaneously. A terminated model request may be repeated and consumes its reserved budget. The shared **memory.md** file can also carry operator decisions and known issues between attempts.
-
-Worker mounts contain only staged project files and the verification harness. Jobs get a read-only source snapshot, private writable temporary filesystems, no network, no Linux capabilities, numerical non-root IDs and configured CPU, memory, process and time limits. The controller owns all Git writes and the optional remote push. Local file reads, scoped writes, shell/test execution, lint, Git and local documentation retrieval are mediated by the controller. The tool transport is internal Python.
+Every checkpoint and event share a SQLite transaction, so `resume` continues exactly where a run stopped. Worker containers get a read-only snapshot, no network, no capabilities, a non-root user and CPU, memory, process and time limits. The controller owns all Git writes and the optional push.
 
 ## Playbooks
 
-Select `--playbook generic`, `godot`, `mcp-python` or `mcp-typescript`, or let the orchestrator route the idea.
+- **generic**: empty repository. Python, Node and TypeScript are available. Python gets compile and Ruff fatal-error checks, JavaScript syntax checks, TypeScript a compiler pass.
+- **godot**: Godot 4.4 project scaffold with:
+  - a 320×180 pixel-art viewport with nearest filtering
+  - input actions `move_*`, `shoot` and `interact`, registered by the `InputSetup` autoload
+  - a `GameState` autoload stub (`run_seed`, `rng`, `gold`, `quests`)
+  - a main scene running `scripts/main.gd`
 
-- **Generic** starts an empty repository and derives the project from the spec. The supplied image includes Python, Node and TypeScript. Python projects receive compilation and Ruff fatal-error checks. JavaScript gets syntax checks and TypeScript projects with a tsconfig receive a compiler pass. Acceptance and integration checks are executable tests.
-- **Godot** starts with a Godot 4 project, main scene, scripts directory, autoload directory and Linux export preset. Each candidate undergoes headless import, script checks, a 180-frame smoke test and independent GDScript or Python acceptance tests. Engine error logs fail verification even when Godot exits zero. The release captures a real PNG with a software renderer under Xvfb. Set `capture` to false to skip capture. To enable visual review, add a local vision model alias and a `vision` role route with model and temperature. The screenshot is stored as `runs/RUN_ID/game-frame.png`. Exporting a distributable binary additionally requires matching export templates.
-- **MCP** scaffolds the official Python or TypeScript SDK. QA supplies per-tool valid and invalid fixtures under its slice directory. The final scripted stdio client initializes a real session, enumerates every page of tools, checks fixture coverage and schemas, calls every tool, and requires invalid inputs to fail. Independent tests check semantics, resources and prompts as applicable. Review includes input validation, path traversal, command injection, secrets and least privilege. Client configuration and usage belong in the generated README. [Official MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)
+  Scaffold files the game depends on (`project.godot`, `scenes/main.tscn`, input setup, export preset) can't be assigned to slices. Every candidate goes through headless import, an in-engine compile of every script (autoloads included), a 180-frame smoke run and the slice's tests. Harmless exit-time leak messages are ignored; any other `ERROR`/`SCRIPT ERROR` fails. The release runs 600 frames and captures a PNG frame under Xvfb (`capture: false` to skip). Add a `vision` role route to have a vision model review that frame.
+- **mcp-python / mcp-typescript**: official SDK scaffold. The final check is a scripted stdio client that lists every tool and calls each one with QA's valid and invalid fixtures.
 
-Each module in **playbooks/** exposes `GUIDE`, `scaffold(kind)` and `checks(kind, root, final)`. Register a new playbook in the mapping, routing schema and CLI choices. Give the worker image any dependencies needed for offline verification.
+Each module in **playbooks/** exposes `GUIDE`, `scaffold(kind)`, `checks(kind, root, final)` and optionally `RESERVED`.
+
+## Why earlier runs failed on simple prompts
+
+- **Generic prompts.** The prompt-size gate counted bytes as tokens. The first repair attempt of even a small CLI (task, source excerpts and 1.5 KB of test failure) exceeded the 8K context, raised an error and ended the run. Prompts are now measured realistically and trimmed instead.
+- **Godot QA suites never got accepted.** Tests were parse-checked on the baseline, so a test that `preload`s a not-yet-written script was rejected as a lint error every time.
+- **Godot code using autoloads always failed "lint".** `godot --check-only` cannot resolve autoload names such as `GameState`.
+- **Correct Godot code failed its tests.** Godot prints `ERROR: ... resources still in use at exit` for harmless leaks, and the error scanner treated that as a failure.
+- **Implementers had too little to go on.** They never saw the tests, got only the first 500–900 characters of the files they depended on, and had to fit every file of a slice into one 2,400-token reply.
+- **One failure stopped everything.** A single nit from the reviewer or integrator, or one blocked slice, stopped the whole run.
 
 ## Check the installation
 
 ```powershell
-python -m unittest discover -s tests -v
-python tests/worker_smoke.py -v
-python tests/pipeline_smoke.py -v
+python -m unittest discover -s tests -v          # contracts, model gateway, skills, MCP client
+python tests/pipeline_smoke.py -v                # generic pipeline: parallel slices, repair, escalation, blocking, push
+python tests/godot_pipeline_smoke.py -v          # Godot pipeline and benchmark probe on the reference game
+python tests/worker_smoke.py -v                  # Docker worker images: Godot, MCP SDKs
 ```
 
-The first suite checks local contracts, filesystem scope, task graphs, endpoint restrictions and persistent state. The second uses Docker to exercise Godot import, script parsing, runtime and frame capture, both official MCP SDKs over stdio, and propagation of a deliberately failing test. The pipeline integration suite executes parallel worktrees, an intentional implementation failure and repair, re-entry after completion, and a real Git push to a disposable local bare repository. Never interpret a blocked run as a finished release. Inspect its last error and the verification transcript with `replay`.
-
-#   s o f t w a r e _ f a c t o r y  
- 
+The pipeline tests use the real worker images when they exist. Otherwise they run the same checker on the host (Godot must then be on `PATH`). A blocked run is not a release: inspect it with `replay`.

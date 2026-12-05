@@ -22,6 +22,11 @@ def main():
         "--playbook", choices=["generic", "mcp-python", "mcp-typescript", "godot"]
     )
     run.add_argument("--remote")
+    bench = cmds.add_parser("bench", help="Run a benchmark idea and score the release")
+    bench.add_argument("name", nargs="?", default="cowboy")
+    bench.add_argument("--id", help="Reuse or name the run folder")
+    bench.add_argument("--probe-only", action="store_true", help="Only score an existing run")
+    cmds.add_parser("doctor", help="Check models, sandbox images, skills and MCP servers")
     for name in ("resume", "replay", "lab", "publish"):
         p = cmds.add_parser(name)
         p.add_argument("id")
@@ -43,6 +48,21 @@ def main():
         if name == "lab":
             p.add_argument("--port", type=int, default=8765)
     args = cli.parse_args()
+    if args.cmd == "doctor":
+        from bench import doctor
+
+        rows = doctor(config(args.config))
+        for ok, text in rows:
+            print(("[ok]   " if ok else "[FAIL] ") + text)
+        sys.exit(0 if all(ok for ok, _ in rows) else 1)
+    if args.cmd == "bench":
+        from bench import run as bench
+
+        report = bench(config(args.config), args.runs, args.name, args.id, args.probe_only)
+        for name, check in report["checks"].items():
+            print(("[ok]   " if check["ok"] else "[FAIL] ") + name)
+        print(json.dumps({k: v for k, v in report.items() if k != "checks"}, indent=2))
+        sys.exit(0 if report["passed_benchmark"] else 1)
     id = getattr(args, "id", None) or uuid.uuid4().hex[:12]
     if not re.fullmatch("[a-zA-Z0-9_-]{1,64}", id):
         cli.error("Invalid run ID")
