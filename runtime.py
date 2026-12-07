@@ -214,7 +214,7 @@ class Model:
             fields[k] = shorten(fields[k], max(200, min(len(fields[k]) - over, int(len(fields[k]) * 0.7))))
         return fields
 
-    def ask(self, role, agent, task, fields, image=None, bump=0, workspace=None, extra=""):
+    def ask(self, role, agent, task, fields, image=None, bump=0, workspace=None, extra="", brief=None):
         fields = {k: v if isinstance(v, str) else encoded(v) for k, v in fields.items()}
         validate(fields, input_schema(role))
         import copy
@@ -230,7 +230,8 @@ class Model:
                 pattern=rf"^tests/s{index}/(test_[A-Za-z0-9_]+[.](py|js|ts|gd)|cases[.]json)$"
             )
         route = self.route(role, bump)
-        memory = (self.log.folder / "memory.md").read_text(encoding="utf8")
+        # A role-scoped brief from the notebook replaces the whole project memory.
+        memory = brief if brief is not None else (self.log.folder / "memory.md").read_text(encoding="utf8")
         system = PROMPTS[role] + "\nReply with ONE JSON object shaped " + shape(schema) + "\nProject memory:\n" + memory
         budget = route["context"] - route["output"] - 96 - (700 if image else 0)
         if self.toolbox and route.get("skill_bytes", 0):

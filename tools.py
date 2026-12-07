@@ -201,6 +201,7 @@ class Toolbox:
         self.skills = Skills([d for d in dirs if d.is_dir()])
         self.servers = {n: MCPServer(n, s) for n, s in cfg.get("mcp_servers", {}).items()}
         self.mcp_specs = {}
+        self.notebook = None  # set by the Factory: the run's Obsidian notes
         atexit.register(self.close)
 
     def close(self):
@@ -217,6 +218,11 @@ class Toolbox:
                 spec("list_files", "List project files.", glob="glob such as scripts/*.gd or *"),
                 spec("read_file", "Read a project file (read-only).", path="relative path"),
                 spec("search_project", "Regex search in project text files.", pattern="regular expression"),
+            ]
+        if "notes" in wanted and self.notebook:
+            out += [
+                spec("list_notes", "List this run's notes (spec, plan, slice notes) and durable lessons.", filter="substring or *"),
+                spec("read_note", "Read a note: plan, spec, index, slice-N or lessons.", name="note name"),
             ]
         for server in self.servers:
             if "mcp:*" not in wanted and f"mcp:{server}" not in wanted:
@@ -244,6 +250,13 @@ class Toolbox:
         try:
             if name == "read_skill":
                 return self.skills.read(str(args.get("name", "")))
+            if name in ("list_notes", "read_note"):
+                if not self.notebook:
+                    return "ERROR: no notebook"
+                if name == "read_note":
+                    return self.notebook.lookup(args.get("name", ""))
+                want = str(args.get("filter") or "*").strip("*").lower()
+                return "\n".join(l for l in self.notebook.listing().splitlines() if want in l.lower())
             if name.startswith("mcp__"):
                 _, server, tool = name.split("__", 2)
                 return self.servers[server].call(tool, args)

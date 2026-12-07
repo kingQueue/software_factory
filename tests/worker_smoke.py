@@ -8,6 +8,9 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import os
+
+os.environ["FACTORY_VAULT"] = "off"  # keep test notes out of the real vault
 from pipeline import Factory
 from playbooks import BOOKS
 from runtime import ROOT, config, git, write_files

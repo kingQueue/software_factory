@@ -11,6 +11,7 @@ from pathlib import Path
 
 from playbooks import BOOKS
 from runtime import ROOT, Ledger, Model, encoded, git, safe_path, sandbox, write_files
+from notes import Notebook
 from tools import Toolbox
 
 STEP = re.compile(r"FACTORY_FAILED_STEP \d+ (\[.*\])")
@@ -163,9 +164,12 @@ class Factory:
         self.repo = self.root / "project"
         self.model = Model(cfg, self.log)
         self.model.toolbox = self.toolbox = Toolbox(cfg, ROOT)
+        # Agents keep their working memory as Markdown notes (the Obsidian vault when
+        # configured), so prompts carry a short brief instead of the whole history.
+        self.notes = self.toolbox.notebook = Notebook(cfg, self.root)
         self.merge_lock = threading.Lock()
 
-    def checkpoint(self, key, role, fields, check=None, agent=None):
+    def checkpoint(self, key, role, fields, check=None, agent=None, brief=None):
         prior = self.log.get(key)
         if prior is not None:
             return prior
@@ -173,7 +177,8 @@ class Factory:
             doc_only = role == "qa" and fields["task"]["files"] == ["README.md"]
             try:
                 value = self.model.ask(
-                    "doc_qa" if doc_only else role, agent or role, key, fields, bump=attempt
+                    "doc_qa" if doc_only else role, agent or role, key, fields, bump=attempt,
+                    brief=brief,
                 )
             except ValueError as e:
                 # Unparseable or oversized replies: retry on the next rung.
@@ -181,6 +186,8 @@ class Factory:
                 if attempt == 2:
                     raise
                 continue
+            if value.get("notes") and str(key).startswith("qa:"):
+                self.notes.append("slice-" + key.split(":")[1], "QA notes", value["notes"])
             if doc_only:
                 name = "tests/s" + key.split(":")[1] + "/test_readme.py"
                 body = (
@@ -351,6 +358,7 @@ class Factory:
                 tests="\n".join(sources)[:6000],
                 failure=error,
             ),
+            brief=self.notes.brief(self.log.get("plan"), i),
         )
         known = set(failing)
         drop = [
@@ -364,8 +372,17 @@ class Factory:
             "triage", "architect", i, {**verdict, "dropped": drop},
             {f"triaged:{i}": count + 1, f"qa_total:{i}": original},
         )
+        self.notes.append(
+            f"slice-{i}", "Triage",
+            "\n".join(f"- {v['name']}: {v['verdict']}. {v['reason']}" for v in verdict["tests"])
+            + f"\nDropped: {', '.join(drop) or 'none'}",
+        )
         if not drop:
             return None
+        self.notes.lesson(
+            f"slice {i} ({t['title']}): QA wrote unsatisfiable tests; dropped "
+            + "; ".join(f"{v['name']}: {v['reason']}" for v in verdict["tests"] if v["verdict"] == "drop")
+        )
         pruned = dict(qa, files=[dict(f) for f in qa["files"]])
         for f in pruned["files"]:
             names = [d.partition("::")[2] for d in drop if d.partition("::")[0] == f["path"]]
@@ -397,9 +414,14 @@ class Factory:
             dict(
                 task=self.log.get("plan")["tasks"][i],
                 tests=encoded(tests)[:1700],
-                failure=(str(problem)[:700] + "\n" + self.log.get(f"feedback:{i}", ""))[:1500],
+                failure=(str(problem)[:700] + "\n" + self.log.get(f"feedback:{i}", ""))[:1100]
+                + "\nSlice history:\n" + self.notes.history(i, 3, 600),
             ),
+            brief=self.notes.brief(self.log.get("plan"), i),
         )
+        self.notes.append(f"slice-{i}", "Rescope", f"{verdict['action']}: {verdict['rationale']}")
+        if verdict["action"] != "repair_implementation":
+            self.notes.lesson(f"slice {i}: re-scoped ({verdict['action']}): {verdict['rationale']}")
         updates = {
             f"rescoped:{i}": rescoped + 1,
             f"failing:{i}": None,
@@ -626,6 +648,7 @@ class Factory:
                     + " and use that path in the runner argv. Place any cases.json there.",
                 ),
                 qa_check,
+                brief=self.notes.brief(self.log.get("plan"), i),
             )
             write_files(ws, qa["files"], lambda p: p.startswith(prefix))
             base = self.log.get(f"base:{i}") or git(ws, "rev-parse", "HEAD")
@@ -664,6 +687,10 @@ class Factory:
                         "Retry cap reached. Inspect the slice and re-scope."
                     )
                 feedback = self.log.get(f"feedback:{i}", "")
+                history = self.notes.history(i)
+                if history and attempt:
+                    feedback += "\nEarlier attempts (from the slice note):\n" + history
+                brief = self.notes.brief(self.log.get("plan"), i)
                 # Cheapest adequate model first; climb the role's ladder after failures.
                 level = self.log.get(f"level:{i}", 0) + (
                     1 if attempt >= self.cfg.get("escalate_after", 2) else 0
@@ -684,7 +711,7 @@ class Factory:
                     targets = named or targets
                 per_file = len(targets) > 1 and self.cfg.get("per_file", True)
                 groups = [[f] for f in targets] if per_file else [targets]
-                written = {}
+                written, agent_notes = {}, []
                 for group in groups:
                     source = dict(deps)
                     for f in t["files"]:
@@ -714,7 +741,10 @@ class Factory:
                             bump=level,
                             workspace=ws,
                             extra=extra,
+                            brief=brief,
                         )
+                        if candidate.get("notes"):
+                            agent_notes.append(candidate["notes"])
                     except ValueError as e:
                         # A malformed or oversized reply is a repairable attempt, not a blocker.
                         self.log.emit("reply_rejected", agent, i, {"message": str(e)[:300]})
@@ -729,6 +759,7 @@ class Factory:
                     if owned:
                         write_files(ws, owned, lambda p: p in group)
                         written.update({f["path"]: True for f in owned})
+                self.notes.attempt(i, attempt + 1, level, list(written), "\n".join(agent_notes))
                 if not written:
                     self.state(
                         i,
@@ -745,6 +776,7 @@ class Factory:
                 diff = git(ws, "diff", "--cached", base, "--", *t["files"])
                 signature = digest(diff)
                 if not diff or signature == self.log.get(f"diff:{i}"):
+                    self.notes.result(i, attempt + 1, "No change: the patch repeated an earlier one.")
                     if self.escalate(i):
                         continue
                     if attempt >= self.cfg["retries"]:
@@ -770,6 +802,7 @@ class Factory:
                             "reviewer",
                             i,
                             dict(task=t, diff=diff[:12000], evidence=evidence),
+                            brief=brief,
                         )
                         self.log.emit("review_verdict", "reviewer", i, review)
                         rejected = self.log.get(f"rejections:{i}", 0)
@@ -793,6 +826,7 @@ class Factory:
                     failing = sorted(set(FAILED_TEST.findall(str(e))))
                     same = failing and failing == self.log.get(f"failing:{i}")
                     streak = self.log.get(f"fail_streak:{i}", 0) + 1 if same else 1
+                    self.notes.result(i, attempt + 1, "Failed.", failing, "" if failing else error)
                     self.state(
                         i,
                         agent,
@@ -827,6 +861,15 @@ class Factory:
                 approved = git(ws, "rev-parse", "HEAD")
                 self.log.emit(
                     "commit", agent, i, {"sha": approved}, {f"approved:{i}": approved}
+                )
+                self.notes.result(i, attempt + 1, "Passed: tests green" + ("" if role == "asset" else ", review done") + ".")
+                self.notes.handoff(
+                    i, approved, t["files"],
+                    "\n".join(
+                        f"# {f}\n" + signatures(f, (ws / f).read_text(encoding="utf8"))
+                        for f in t["files"] if (ws / f).is_file()
+                    ),
+                    "\n".join(agent_notes),
                 )
             with self.merge_lock:
                 git(self.repo, "merge", "--no-edit", approved)
@@ -878,6 +921,7 @@ class Factory:
                 ):
                     self.kind = "generic"
                 self.guide = BOOKS[self.kind].GUIDE
+                self.notes.start(idea, self.kind)
                 self.toolbox.skills.kind = self.kind
                 spec = self.checkpoint(
                     "spec", "planner", dict(idea=idea, playbook=self.guide)
@@ -911,6 +955,7 @@ class Factory:
                     dict(spec=spec, playbook=self.guide, scaffold=list(scaffold)),
                     lambda p: validate_plan(p, getattr(BOOKS[self.kind], "RESERVED", ())),
                 )
+                self.notes.plan(spec, plan)
                 if not self.log.get("initialized"):
                     self.repo.mkdir(exist_ok=True)
                     git(self.repo, "init", "-b", "main")
@@ -1027,9 +1072,17 @@ class Factory:
                     {"sha": sha},
                     {"complete": True, "release_sha": sha},
                 )
+                self.notes.append("index", "Release", f"Commit `{sha[:10]}`. All acceptance suites passed together.\n"
+                                  + ("Release review: " + verdict["feedback"][:400]))
+                self.notes.finish("released")
                 return self.repo
             except Exception as e:
                 self.log.emit("error", "orchestrator", "run", {"message": str(e)})
+                try:
+                    self.notes.append("index", "Stopped", str(e)[:800])
+                    self.notes.status("blocked")
+                except OSError:
+                    pass
                 raise
 
     def publish(self, remote, sha):

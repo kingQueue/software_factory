@@ -103,6 +103,22 @@ Model requests to Ollama are streamed, so `request_seconds` bounds silence (a mo
 
 Every checkpoint and event share a SQLite transaction, so `resume` continues exactly where a run stopped. Worker containers get a read-only snapshot, no network, no capabilities, a non-root user and CPU, memory, process and time limits. The controller owns all Git writes and the optional push.
 
+## Agent notes (Obsidian vault)
+
+Agents keep their working memory as Markdown notes, so prompts carry a short brief rather than everything so far. Set `vault` in `factory.yaml` (default `~/OneDrive/Desktop/me_vault`), or set the `FACTORY_VAULT` environment variable to a path, or to `off` to keep notes in `runs/<id>/notes` instead.
+
+| Where | What |
+|---|---|
+| `AI/software_factory/<run>/` | Run index, spec, plan and one note per slice. Note names start with the run ID, so Obsidian links stay unique. |
+| `AI/software_factory/_runs.md` | One line per run, newest first. |
+| `Resources/software_factory/lessons.md` | Durable lessons recorded when tests are pruned or slices are re-scoped. |
+| `Archive/software_factory/<run>/` | Where a run's notes move once it is released. |
+
+- **Agent notes:** implementer and QA replies carry an optional `notes` field. It is written into the slice note, beside each attempt's result, triage verdicts, re-scopes and the final hand-off (public signatures and commit).
+- **Brief:** slice agents get the conventions plus only their own slice and its dependencies, not the whole project layout.
+- **Retries:** a retry gets the last three attempts and results from the slice note, so the model doesn't repeat an approach that already failed.
+- **On demand:** from tool level 1, agents can call `list_notes` and `read_note` (plan, spec, slice-N, lessons) instead of receiving those inline.
+
 ## Playbooks
 
 - **generic**: empty repository. Python (standard library and pytest), Node and TypeScript are available; nothing can be installed. Python gets compile and Ruff fatal-error checks, JavaScript syntax checks, TypeScript a compiler pass. Games and other interactive programs are steered to a pure, headlessly tested logic module plus a separate `tkinter` window module (`curses` does not exist on Windows; `pygame` is not installed). The worker image includes Tk so the window module can be imported in tests.
