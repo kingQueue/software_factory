@@ -2,10 +2,11 @@
   "api": "ollama",
   "endpoint": "http://127.0.0.1:11434",
   "models": {
-    "small": "qwen4:4b",
-    "coder": "qwen4-coder",
-    "general": "qwen4",
-    "reasoner": {"name": "qwen4", "think": true}
+    "small": "qwen3-coder:30b",
+    "coder": "qwen3-coder:30b",
+    "general": "qwen3-coder:30b",
+    "reasoner": "qwen3:30b-a3b-instruct-2507-q4_K_M",
+    "judge": {"name": "qwen4:latest", "think": true}
   },
   "concurrency": 1,
   "workers": 2,
@@ -22,7 +23,7 @@
   "wall_seconds": 21600,
   "iterations": 600,
   "engine": "docker",
-  "image": "software-factory-worker:1",
+  "image": "software-factory-worker:2",
   "godot_image": "software-factory-godot:1",
   "memory": "3g",
   "cpus": 2,
@@ -32,11 +33,13 @@
   "roles": {
     "orchestrator": {"model": "small", "temperature": 0.1, "output": 256},
     "planner": {"model": "general", "temperature": 0.5, "output": 1600},
-    "architect": {"model": "coder", "escalate": ["reasoner"], "temperature": 0.3, "output": 3000, "skill_bytes": 2800},
-    "qa": {"model": "coder", "escalate": ["reasoner"], "temperature": 0.2, "output": 3500, "skill_bytes": 3200,
+    "architect": {"model": "coder", "escalate": ["reasoner"], "temperature": 0.3, "output": 3000, "output_max": 6000, "skill_bytes": 2800},
+    "qa": {"model": "coder", "escalate": ["reasoner", "judge"], "temperature": 0.2, "output": 3500, "output_max": 12000, "skill_bytes": 3200,
            "tools": ["skills", "project", "mcp:*"], "tools_from_level": 1},
-    "implementer": {"model": "coder", "escalate": ["reasoner"], "temperature": 0.15, "output": 4096, "output_max": 8192,
+    "implementer": {"model": "coder", "escalate": ["reasoner", "judge"], "temperature": 0.15, "output": 4096, "output_max": 12000,
                     "skill_bytes": 3600, "tools": ["skills", "project", "mcp:*"], "tools_from_level": 1},
+    "triage": {"model": "judge", "temperature": 0.2, "output": 4096, "output_max": 8192},
+    "rescope": {"model": "judge", "temperature": 0.2, "output": 4096, "output_max": 8192},
     "asset": {"model": "small", "escalate": ["coder"], "temperature": 0.4, "output": 2500, "skill_bytes": 1200},
     "reviewer": {"model": "small", "temperature": 0.1, "output": 400, "skill_bytes": 1500},
     "integrator": {"model": "small", "temperature": 0.1, "output": 400}

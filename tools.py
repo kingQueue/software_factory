@@ -50,7 +50,7 @@ class Skills:
                 )
 
     def applicable(self, role):
-        base = {"doc_qa": "qa", "rescope": "architect"}.get(role, role)
+        base = {"doc_qa": "qa", "rescope": "architect", "triage": "architect"}.get(role, role)
         for s in self.items.values():
             if s["playbooks"] and self.kind not in s["playbooks"]:
                 continue
@@ -285,7 +285,10 @@ class Toolbox:
         from runtime import encoded, shorten
 
         ollama = model.cfg.get("api", "openai") == "ollama"
-        out = min(700, route["output"])
+        spec = model.cfg["models"].get(route.get("alias"), "")
+        thinking = isinstance(spec, dict) and spec.get("think")
+        # Thinking tokens count against the reply limit, so give thinking models room.
+        out = route["output"] if thinking else min(700, route["output"])
         messages = [
             dict(
                 role="system",

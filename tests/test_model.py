@@ -75,8 +75,10 @@ class ModelBoundary(unittest.TestCase):
         replies = self.use(['{"files":[{"path":"core.py","content":"x=1"}]}'], "ollama")
         fields = dict(task=TASK, source={}, feedback="", playbook="", tests="")
         self.model.ask("implementer", "impl", 0, fields, bump=1)
-        self.assertEqual(replies.calls[0]["model"], "qwen4")
-        self.assertIs(replies.calls[0]["think"], True)
+        spec = self.cfg["models"]["reasoner"]
+        spec = spec if isinstance(spec, dict) else dict(name=spec)
+        self.assertEqual(replies.calls[0]["model"], spec["name"])
+        self.assertIs(replies.calls[0]["think"], bool(spec.get("think", False)))
 
     def test_truncated_reply_retried(self):
         replies = self.use([('{"files":[{"path":"core.py","content":"x', "length"),

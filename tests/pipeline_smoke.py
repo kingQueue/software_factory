@@ -128,12 +128,55 @@ class Stubborn(ScriptedRoles):
     def ask(self, role, agent, task, fields, **kw):
         if role == "rescope":
             return dict(action="operator", rationale="needs a human")
+        if role == "triage":
+            return dict(tests=[dict(name="test_result", verdict="keep", reason="the code is wrong")])
         if role == "implementer":
             self.levels.append(kw.get("bump", 0))
             return dict(files=[dict(path="hello.py", content=f"def greet(): return 'bye{len(self.levels)}'\n")])
         if role == "asset":
             return dict(files=[dict(path="README.md", content="# Usage\nCall hello.greet().\n")])
         return super().ask(role, agent, task, fields, **kw)
+
+
+class Contradictory(ScriptedRoles):
+    """QA writes one sound test and one that contradicts it; triage must drop the bad one."""
+
+    def __init__(self):
+        self.triaged = []
+
+    def ask(self, role, agent, task, fields, **kw):
+        if role == "qa" and task == "qa:0":
+            body = (
+                "from hello import greet\n\n"
+                "def test_result():\n    assert greet() == 'hello'\n\n"
+                "def test_contradiction():\n    assert greet() == 'bye'\n"
+            )
+            return dict(files=[dict(path="tests/s0/test_slice.py", content=body)], command=["pytest", "tests/s0/test_slice.py"])
+        if role == "triage":
+            self.triaged.append(fields["tests"])
+            return dict(tests=[dict(name="tests/s0/test_slice.py::test_contradiction", verdict="drop",
+                                    reason="expects 'bye' while test_result expects 'hello'")])
+        if role == "implementer":
+            self.levels.append(kw.get("bump", 0))  # a different patch every attempt
+            return dict(files=[dict(path="hello.py", content=f"def greet():  # attempt {len(self.levels)}\n    return 'hello'\n")])
+        if role == "asset":
+            return dict(files=[dict(path="README.md", content="# Usage\nCall hello.greet().\n")])
+        return super().ask(role, agent, task, fields, **kw)
+
+
+class Triage(unittest.TestCase):
+    def test_contradictory_test_is_pruned_and_slice_ships(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            factory = Factory(config(ROOT / "factory.yaml"), Path(tmp) / "run")
+            factory.model = Contradictory()
+            factory.model.levels = []
+            factory.run("Tiny greeting", "generic")
+            self.assertTrue(factory.log.get("complete"))
+            self.assertIn("test_contradiction", factory.model.triaged[0])
+            suite = factory.log.get("qa:0")["files"][0]["content"]
+            self.assertNotIn("test_contradiction", suite)
+            self.assertIn("test_result", suite)
+            factory.log.db.close()
 
 
 class Blocking(unittest.TestCase):

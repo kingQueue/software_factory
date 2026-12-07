@@ -7,7 +7,7 @@ Turn a plain-language idea into a local Git project with independent acceptance 
 1. Start Docker Desktop and Ollama, and pull the models named in **factory.yaml** (see [Models](#models-and-cost-routing)).
 2. Build the worker images once (needs internet):
    ```powershell
-   docker build -t software-factory-worker:1 -f worker/Dockerfile worker
+   docker build -t software-factory-worker:2 -f worker/Dockerfile worker
    docker build -t software-factory-godot:1 -f worker/Godot.Dockerfile worker
    ```
 3. Check the setup, then run something:
@@ -44,10 +44,13 @@ A hand-written reference game in **benchmarks/cowboy/reference** scores 17/17 an
 
 | Alias | Default tag | Used by |
 |---|---|---|
-| `small` | `qwen4:4b` | orchestrator, reviewer, integrator, README/asset writing |
-| `coder` | `qwen4-coder` | architect, QA, implementers |
-| `general` | `qwen4` | product planner |
-| `reasoner` | `qwen4` with thinking on | escalation rung for architect, QA and implementers |
+| `small` | `qwen3-coder:30b` | orchestrator, reviewer, integrator, README/asset writing |
+| `coder` | `qwen3-coder:30b` | architect, QA, implementers |
+| `general` | `qwen3-coder:30b` | product planner |
+| `reasoner` | `qwen3:30b-a3b-instruct-2507-q4_K_M` | first escalation rung for architect, QA and implementers |
+| `judge` | `qwen4:latest` with thinking on | test triage and re-scoping; last rung for QA and implementers |
+
+The cheap roles share one model so Ollama never has to hold two large models at once. The `judge` is slow (several minutes per call on a single consumer GPU) but it is only called when a slice is stuck, and it is the one that reliably tells a wrong test from wrong code. `triage` and `rescope` have their own entries under `roles`; a judgement role without one borrows the architect's route.
 
 A role moves up its `escalate` ladder only when it is struggling: after `escalate_after` failed attempts, on a repeated identical failure or empty patch, and on each retry of a rejected QA or plan contract. Escalated attempts also unlock tool research (see below). Set the tags to whatever `ollama list` shows on your machine. `doctor` flags any tag the server doesn't have. A model entry can be a plain tag or `{"name": TAG, "think": true}`.
 
@@ -92,13 +95,17 @@ How a slice is driven:
 1. QA's suite must fail on the pre-change tree at the suite itself, not at a lint step. Each failed sandbox step is marked, so this check doesn't depend on log output surviving truncation.
 2. Implementers see the actual tests, the current text of the file being written, and the declarations (functions, classes, signals, vars) of dependency files and sibling files.
 3. Multi-file slices are generated one file per request, which avoids truncated JSON. On repair, only the files named in the failure are regenerated; if none are named, the whole slice is.
-4. Failures go back as feedback. Repeated identical failures escalate the model before the Architect re-scopes once. A slice that is still stuck is marked blocked, but independent slices keep going. The run then stops with a summary, and `resume --repair` gives the slice a new attempt with your guidance.
+4. Failures go back as feedback, with the assertion and error lines pulled to the top of the test output. A malformed or truncated model reply, or a resubmitted identical patch, counts as a failed attempt with feedback instead of blocking the slice. Repeated identical failures escalate the model.
+5. When the same tests fail against `stuck_after` (default 3) different patches, the `triage` judge reviews each of those tests against the criteria and interface. Tests that no correct implementation could pass (self-contradictory, tracing mistakes, assumptions about random values, private members) are removed, never more than half of the original suite, and the slice continues. If nothing is removed, the Architect re-scopes (up to `rescopes`, default 2): it repairs the tests or the implementation, or asks the operator.
+6. A slice that is still stuck is marked blocked, but independent slices keep going. The run then stops with a summary, and `resume --repair` gives the slice a new attempt with your guidance.
+
+Model requests to Ollama are streamed, so `request_seconds` bounds silence (a model loading or a stalled server), not the length of a long answer. Timeouts and connection errors are retried.
 
 Every checkpoint and event share a SQLite transaction, so `resume` continues exactly where a run stopped. Worker containers get a read-only snapshot, no network, no capabilities, a non-root user and CPU, memory, process and time limits. The controller owns all Git writes and the optional push.
 
 ## Playbooks
 
-- **generic**: empty repository. Python, Node and TypeScript are available. Python gets compile and Ruff fatal-error checks, JavaScript syntax checks, TypeScript a compiler pass.
+- **generic**: empty repository. Python (standard library and pytest), Node and TypeScript are available; nothing can be installed. Python gets compile and Ruff fatal-error checks, JavaScript syntax checks, TypeScript a compiler pass. Games and other interactive programs are steered to a pure, headlessly tested logic module plus a separate `tkinter` window module (`curses` does not exist on Windows; `pygame` is not installed). The worker image includes Tk so the window module can be imported in tests.
 - **godot**: Godot 4.4 project scaffold with:
   - a 320×180 pixel-art viewport with nearest filtering
   - input actions `move_*`, `shoot` and `interact`, registered by the `InputSetup` autoload
@@ -118,6 +125,15 @@ Each module in **playbooks/** exposes `GUIDE`, `scaffold(kind)`, `checks(kind, r
 - **Correct Godot code failed its tests.** Godot prints `ERROR: ... resources still in use at exit` for harmless leaks, and the error scanner treated that as a failure.
 - **Implementers had too little to go on.** They never saw the tests, got only the first 500–900 characters of the files they depended on, and had to fit every file of a slice into one 2,400-token reply.
 - **One failure stopped everything.** A single nit from the reviewer or integrator, or one blocked slice, stopped the whole run.
+
+Later, getting a plain prompt (`Make the classic Snake game.`) through to a release on a single local GPU turned up these blockers:
+
+- **Configured models didn't exist** (`qwen4:4b`, `qwen4-coder`), so every role fell over or was remapped by hand to one huge model.
+- **One malformed reply blocked a slice.** A repeated path in an implementer reply (reported as "File outside assignment"), a truncated reply or an unchanged patch ended the slice at once. These are now retried with feedback.
+- **Long requests timed out.** Non-streamed requests had to finish within `request_seconds`; a slow GPU plus a model swap blew that and blocked the slice. Requests now stream and transient errors are retried.
+- **Games had no viable UI target.** The sandbox had `curses` but no Tk, while Windows has Tk but no `curses`, and nothing told the agents. Plans also split a tiny game into ten single-function files with no entry point.
+- **QA suites were self-contradictory**, and the pipeline could only regenerate the whole suite, which produced new contradictions. Persistent failures now go to per-test triage by a thinking model, which in testing correctly separated 5 invalid tests from 1 valid one where the coder model kept all of them.
+- **Empty test files were accepted.** A cut-off reply produced a suite with no tests, which "failed" the baseline as required and then could never pass.
 
 ## Check the installation
 

@@ -181,7 +181,9 @@ class Model:
         return t
 
     def route(self, role, bump=0):
-        route = dict(self.cfg["roles"][{"rescope": "architect", "doc_qa": "qa"}.get(role, role)])
+        roles = self.cfg["roles"]
+        # Judgement roles may have their own route; otherwise they borrow their parent's.
+        route = dict(roles[role] if role in roles else roles[{"rescope": "architect", "triage": "architect", "doc_qa": "qa"}.get(role, role)])
         ladder = [route["model"], *route.get("escalate", [])]
         route["alias"] = ladder[min(bump, len(ladder) - 1)]
         route["tier"] = min(bump, len(ladder) - 1)
@@ -273,6 +275,33 @@ class Model:
                 ]
         raise ValueError("Structured output failed three validation attempts")
 
+    def request(self, url, body, headers, ollama):
+        """POST once. Ollama replies are streamed, so the timeout bounds silence
+        (model loading, a stalled server) rather than the length of a long answer."""
+        deadline = time.time() + self.remaining()
+        with self.http.open(
+            urllib.request.Request(url, data=body, headers=headers),
+            timeout=min(self.cfg["request_seconds"], self.remaining()),
+        ) as r:
+            if not ollama:
+                return json.loads(r.read(4_000_000))
+            parts, calls, last, size = [], [], {}, 0
+            for line in r:
+                if not line.strip():
+                    continue
+                last = json.loads(line)
+                if last.get("error"):
+                    raise RuntimeError("Inference server error: " + str(last["error"])[:400])
+                msg = last.get("message") or {}
+                parts.append(msg.get("content") or "")
+                calls.extend(msg.get("tool_calls") or [])
+                size += len(line)
+                if size > 4_000_000 or time.time() > deadline:
+                    raise RuntimeError("Inference reply exceeded the size or wall-clock budget")
+                if last.get("done"):
+                    break
+            return dict(last, message=dict(role="assistant", content="".join(parts), tool_calls=calls))
+
     def chat(self, route, agent, task, role, messages, output, schema=None, image=None, tools=None):
         """One budgeted request. Returns content, tool calls, stop reason and usage."""
         self.log.emit("queued", agent, task, {"role": role, "model": route["alias"]})
@@ -300,7 +329,7 @@ class Model:
                 if image:
                     msgs.append(dict(role="user", content="Inspect this frame.", images=[image]))
                 data = dict(
-                    model=name, messages=msgs, stream=False,
+                    model=name, messages=msgs, stream=True,
                     options=dict(num_ctx=route["context"], num_predict=output, temperature=route["temperature"]),
                 )
                 if name not in self.no_think:
@@ -328,18 +357,24 @@ class Model:
             if self.cfg.get("api_key_env") and os.environ.get(self.cfg["api_key_env"]):
                 headers["Authorization"] = "Bearer " + os.environ[self.cfg["api_key_env"]]
             body = encoded(data).encode()
-            try:
-                with self.http.open(
-                    urllib.request.Request(url, data=body, headers=headers),
-                    timeout=min(self.cfg["request_seconds"], self.remaining()),
-                ) as r:
-                    raw = json.loads(r.read(4_000_000))
-            except urllib.error.HTTPError as e:
-                detail = e.read(2000).decode("utf8", "replace")
-                if ollama and "think" in detail and name not in self.no_think:
-                    self.no_think.add(name)
-                    return self.chat(route, agent, task, role, messages, output, schema, image, tools)
-                raise RuntimeError(f"Inference server error {e.code}: {detail[:400]}") from None
+            for attempt in range(3):
+                try:
+                    raw = self.request(url, body, headers, ollama)
+                    break
+                except urllib.error.HTTPError as e:
+                    detail = e.read(2000).decode("utf8", "replace")
+                    if ollama and "think" in detail and name not in self.no_think:
+                        self.no_think.add(name)
+                        return self.chat(route, agent, task, role, messages, output, schema, image, tools)
+                    if e.code < 500 or attempt == 2:
+                        raise RuntimeError(f"Inference server error {e.code}: {detail[:400]}") from None
+                except (TimeoutError, ConnectionError, urllib.error.URLError) as e:
+                    # A stalled or restarting server (for example while swapping models)
+                    # is transient: retry before giving up on this request.
+                    self.log.emit("inference_retry", agent, task, {"message": str(e)[:200], "attempt": attempt + 1})
+                    if attempt == 2:
+                        raise RuntimeError(f"Inference request failed: {e}") from None
+                    time.sleep(5)
             if ollama:
                 msg = raw.get("message", {})
                 usage = dict(prompt_tokens=raw.get("prompt_eval_count", 0), completion_tokens=raw.get("eval_count", 0))
@@ -396,7 +431,9 @@ def write_files(root, files, allowed):
     seen = set()
     for f in files:
         name = safe_path(f["path"])
-        if not allowed(name) or name.casefold() in seen:
+        if name.casefold() in seen:
+            raise ValueError(f"Duplicate file path in one reply: {name}")
+        if not allowed(name):
             raise ValueError(f"File outside assignment: {name}")
         seen.add(name.casefold())
         p = root / name
